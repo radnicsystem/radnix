@@ -20,7 +20,7 @@ Instead of installing software into `/usr` or sharing mutable libraries across a
   ```
 - **Zero-Trace Uninstall & Portability:** Removing an app deletes its folder completely. Moving an app to another user is as simple as copying its folder to their `~/apps/` directory.
 - **Sandboxed Execution (`radnix-run`):** Launches apps inside `bubblewrap` with isolated `PATH`, `LD_LIBRARY_PATH`, and `XDG_*` paths so nothing leaks outside `~/apps/<app>/`.
-- **Installer Dropbox (`~/binary-source/`):** Download `.rpm`, `.AppImage`, or `.deb` packages from official vendor websites into `~/binary-source/` and install them with a single command or via the GTK4 GUI.
+- **Installer Dropbox (`~/binary-source/`):** Download `.rpm`, `.AppImage`, `.deb`, `.tar.xz`, `.tar.bz`/`.tar.bz2`, or `.tar.gz` packages from official vendor websites into `~/binary-source/` and install them via CLI or the GTK4 GUI. If a package doesn't include a `.desktop` or icon file, `radnix` prompts you to provide one and copies it into `desktop/` or `icons/`.
 
 ## Managing Apps
 
@@ -29,6 +29,9 @@ Instead of installing software into `/usr` or sharing mutable libraries across a
 ```bash
 # Install an app from ~/binary-source/ (omit file extension)
 radnix app install ffmpeg
+
+# Optional: pass missing .desktop or icon files non-interactively
+radnix app install blender --desktop ~/Downloads/blender.desktop --icon ~/Downloads/blender.png
 
 # Upgrade one app or all installed apps (preserves config/ and home/)
 radnix app upgrade ffmpeg
@@ -46,7 +49,7 @@ radnix app remove ffmpeg
 
 ### Graphical Manager (`radnix-gui`)
 
-Open **Radnix Apps** from the GNOME application menu (or run `radnix app gui`) to install packages from `~/binary-source/`, launch apps, upgrade them, or delete them with one click.
+Open **Radnix Apps** from the GNOME application menu (or run `radnix app gui`) to install packages from `~/binary-source/`, launch apps, upgrade them, or delete them with one click. If an installer lacks a `.desktop` or icon file, a file picker opens automatically.
 
 ## Building & Installing Radnix
 
@@ -99,6 +102,7 @@ sudo bootc upgrade
 ```text
 radnix/
 ├── .github/workflows/build.yml                        # CI/CD image build & push to ghcr.io
+├── .gitignore                                         # Ignores .ign, .ociarchive, .qcow2, .iso
 ├── Containerfile                                      # Radnix OS definition (FCOS + GNOME + tools)
 ├── radnix.bu                                          # First-boot Butane configuration
 └── rootfs/
