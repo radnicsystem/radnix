@@ -41,8 +41,7 @@ RUN systemctl set-default graphical.target && \
 # Brand the OS as Radnix
 RUN sed -i 's/^NAME=.*/NAME="Radnix"/' /usr/lib/os-release && \
     sed -i 's/^PRETTY_NAME=.*/PRETTY_NAME="Radnix (Fedora CoreOS Atomic Desktop)"/' /usr/lib/os-release && \
-    sed -i 's/^ID=.*/ID=radnix/' /usr/lib/os-release && \
-    sed -i 's/^ID_LIKE=.*/ID_LIKE="fedora"/' /usr/lib/os-release
+    sed -i 's/^VARIANT=.*/VARIANT="Radnix"/' /usr/lib/os-release
 
 # Validate filesystem and bootc/ostree layout
 RUN bootc container lint
