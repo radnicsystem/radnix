@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: radnix-run <app-name> [binary-name] [args...]" >&2
+  exit 1
+fi
+
+APP_NAME="$1"
+shift
+BIN_NAME="${1:-$APP_NAME}"
+if [[ $# -gt 0 ]]; then
+  shift
+fi
+
+APP_DIR="/var/home/${USER}/apps/${APP_NAME}"
+EXEC_PATH="${APP_DIR}/binary/${BIN_NAME}"
+
+if [[ ! -x "${EXEC_PATH}" ]]; then
+  echo "radnix-run: binary not found or not executable: ${EXEC_PATH}" >&2
+  exit 1
+fi
+
+mkdir -p "${APP_DIR}/config" "${APP_DIR}/cache" "${APP_DIR}/home"
+
+BWRAP_ARGS=(
+  --unshare-pid
+  --die-with-parent
+  --ro-bind /usr /usr
+  --symlink usr/lib /lib
+  --symlink usr/lib64 /lib64
+  --symlink usr/bin /bin
+  --symlink usr/sbin /sbin
+  --ro-bind /etc /etc
+  --dev /dev
+  --proc /proc
+  --tmpfs /tmp
+  --tmpfs /var/home
+  --bind "${APP_DIR}/home" "/var/home/${USER}"
+  --bind "${APP_DIR}" "${APP_DIR}"
+  --setenv HOME "/var/home/${USER}"
+  --setenv PATH "${APP_DIR}/binary:/usr/bin:/bin"
+  --setenv LD_LIBRARY_PATH "${APP_DIR}/library"
+  --setenv XDG_CONFIG_HOME "${APP_DIR}/config"
+  --setenv XDG_CACHE_HOME "${APP_DIR}/cache"
+  --setenv XDG_DATA_HOME "${APP_DIR}/config"
+  --setenv XDG_STATE_HOME "${APP_DIR}/config"
+)
+
+[[ -d /dev/dri ]] && BWRAP_ARGS+=(--dev-bind /dev/dri /dev/dri)
+[[ -d /sys ]] && BWRAP_ARGS+=(--ro-bind /sys /sys)
+
+RUNTIME_DIR="/run/user/$(id -u)"
+if [[ -d "${RUNTIME_DIR}" ]]; then
+  BWRAP_ARGS+=(--dir "${RUNTIME_DIR}")
+  for sock in wayland-0 wayland-1 pipewire-0 pulse bus; do
+    if [[ -e "${RUNTIME_DIR}/${sock}" ]]; then
+      BWRAP_ARGS+=(--ro-bind "${RUNTIME_DIR}/${sock}" "${RUNTIME_DIR}/${sock}")
+    fi
+  done
+fi
+
+exec bwrap "${BWRAP_ARGS[@]}" "${EXEC_PATH}" "$@"

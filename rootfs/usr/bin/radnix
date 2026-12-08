@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+import argparse
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+APPS_DIR = Path(os.environ.get("RADNIX_APPS_DIR", Path.home() / "apps"))
+SOURCE_DIR = Path(os.environ.get("RADNIX_SOURCE_DIR", Path.home() / "binary-source"))
+SUBDIRS = ("binary", "library", "icons", "desktop", "config", "cache", "home")
+INSTALL_SUBDIRS = ("binary", "library", "icons", "desktop")
+SUPPORTED_EXTS = (".rpm", ".appimage", ".deb", ".tar.xz", ".tar.bz2", ".tar.bz", ".tar.gz")
+
+
+def ensure_structure(app_dir: Path) -> None:
+    for sub in SUBDIRS:
+        (app_dir / sub).mkdir(parents=True, exist_ok=True)
+
+
+def dir_size_mb(path: Path) -> float:
+    total = sum(f.stat().st_size for f in path.rglob("*") if f.is_file() and not f.is_symlink())
+    return total / (1024 * 1024)
+
+
+def normalize_app_name(filename: str) -> str:
+    stem = re.sub(
+        r"\.(rpm|AppImage|deb|tar\.xz|tar\.bz2|tar\.bz|tar\.gz)$",
+        "",
+        filename,
+        flags=re.IGNORECASE,
+    )
+    stem = re.split(r"[-_]\d", stem, maxsplit=1)[0]
+    return stem.lower()
+
+
+def find_installer(query: str) -> Path | None:
+    if not SOURCE_DIR.exists():
+        return None
+    q = query.lower()
+    candidates = [
+        p for p in sorted(SOURCE_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)
+        if p.is_file() and p.name.lower().endswith(SUPPORTED_EXTS)
+    ]
+    for p in candidates:
+        if normalize_app_name(p.name) == q or p.stem.lower() == q:
+            return p
+    for p in candidates:
+        if p.name.lower().startswith(q):
+            return p
+    return None
+
+
+def rewrite_desktop_files(app_dir: Path, app_name: str) -> None:
+    for desktop_file in (app_dir / "desktop").glob("*.desktop"):
+        lines = desktop_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        updated = []
+        for line in lines:
+            if line.startswith("Exec="):
+                bin_name = Path(line[5:].strip().split()[0]).name
+                updated.append(f"Exec=radnix-run {app_name} {bin_name} %U")
+            elif line.startswith("Icon="):
+                updated.append(f"Icon={Path(line[5:].strip()).stem}")
+            else:
+                updated.append(line)
+        desktop_file.write_text("\n".join(updated) + "\n", encoding="utf-8")
+
+
+def unpack_rpm_to(rpm_path: Path, out_dir: Path) -> None:
+    if not shutil.which("podman"):
+        sys.exit("radnix: podman is required to resolve RPM dependencies")
+
+    script = """
+set -euo pipefail
+dnf install -y --installroot=/mnt/root --releasever=latest --setopt=install_weak_deps=False /src/pkg.rpm patchelf || \
+dnf install -y --installroot=/mnt/root --releasever=41 --setopt=install_weak_deps=False /src/pkg.rpm
+mkdir -p /out/{binary,library,icons,desktop}
+cp -a /mnt/root/usr/bin/* /out/binary/ 2>/dev/null || true
+cp -a /mnt/root/opt/* /out/binary/ 2>/dev/null || true
+find /mnt/root/usr/lib64 /mnt/root/usr/lib -maxdepth 2 -name '*.so*' -exec cp -a {} /out/library/ \\; 2>/dev/null || true
+cp -a /mnt/root/usr/share/applications/*.desktop /out/desktop/ 2>/dev/null || true
+find /mnt/root/usr/share/icons -type f \\( -name '*.svg' -o -name '*.png' \\) -exec cp -n {} /out/icons/ \\; 2>/dev/null || true
+if command -v patchelf >/dev/null 2>&1; then
+  for b in /out/binary/*; do
+    [ -f "$b" ] && [ -x "$b" ] && patchelf --set-rpath '$ORIGIN/../library' "$b" 2>/dev/null || true
+  done
+fi
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp) / "stage"
+        stage.mkdir()
+        res = subprocess.run([
+            "podman", "run", "--rm",
+            "-v", f"{out_dir}:/out:Z",
+            "-v", f"{stage}:/mnt/root:Z",
+            "-v", f"{rpm_path.resolve()}:/src/pkg.rpm:ro,Z",
+            "quay.io/fedora/fedora:latest",
+            "bash", "-c", script,
+        ], check=False)
+        if res.returncode != 0:
+            sys.exit(f"radnix: failed to unpack '{rpm_path.name}'")
+
+
+def unpack_deb_to(deb_path: Path, out_dir: Path) -> None:
+    if not shutil.which("podman"):
+        sys.exit("radnix: podman is required to unpack .deb packages")
+
+    script = """
+set -euo pipefail
+dnf install -y binutils patchelf tar xz zstd >/dev/null
+mkdir -p /tmp/deb /mnt/root /out/{binary,library,icons,desktop}
+cd /tmp/deb
+ar x /src/pkg.deb
+tar -xf data.tar.* -C /mnt/root
+cp -a /mnt/root/usr/bin/* /out/binary/ 2>/dev/null || true
+cp -a /mnt/root/opt/* /out/binary/ 2>/dev/null || true
+cp -a /mnt/root/usr/share/applications/*.desktop /out/desktop/ 2>/dev/null || true
+find /mnt/root/usr/share/icons -type f \\( -name '*.svg' -o -name '*.png' \\) -exec cp -n {} /out/icons/ \\; 2>/dev/null || true
+find /mnt/root -name '*.so*' -exec cp -a {} /out/library/ \\; 2>/dev/null || true
+
+SONAMES=$(find /out/binary -type f -executable -exec readelf -d {} + 2>/dev/null \
+  | awk -F'[][]' '/NEEDED/{print $2}' | sort -u || true)
+mkdir -p /mnt/fedlibs
+for so in $SONAMES; do
+  [ -e "/out/library/$so" ] && continue
+  dnf install -y --installroot=/mnt/fedlibs --releasever=latest --setopt=install_weak_deps=False \
+    "${so}()(64bit)" >/dev/null 2>&1 || true
+done
+find /mnt/fedlibs/usr/lib64 -maxdepth 2 -name '*.so*' -exec cp -an {} /out/library/ \\; 2>/dev/null || true
+
+for b in /out/binary/*; do
+  [ -f "$b" ] && [ -x "$b" ] && patchelf --set-rpath '$ORIGIN/../library' "$b" 2>/dev/null || true
+done
+"""
+    res = subprocess.run([
+        "podman", "run", "--rm",
+        "-v", f"{out_dir}:/out:Z",
+        "-v", f"{deb_path.resolve()}:/src/pkg.deb:ro,Z",
+        "quay.io/fedora/fedora:latest",
+        "bash", "-c", script,
+    ], check=False)
+    if res.returncode != 0:
+        sys.exit(f"radnix: failed to unpack '{deb_path.name}'")
+
+
+def unpack_appimage_to(appimage_path: Path, out_dir: Path, app_name: str) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        local_img = tmp_dir / appimage_path.name
+        shutil.copy2(appimage_path, local_img)
+        local_img.chmod(local_img.stat().st_mode | stat.S_IEXEC)
+
+        res = subprocess.run([
+            "bwrap", "--ro-bind", "/usr", "/usr",
+            "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64",
+            "--symlink", "usr/bin", "/bin",
+            "--dev", "/dev", "--proc", "/proc",
+            "--bind", str(tmp_dir), str(tmp_dir),
+            "--chdir", str(tmp_dir),
+            str(local_img), "--appimage-extract",
+        ], stdout=subprocess.DEVNULL, check=False)
+        squash = tmp_dir / "squashfs-root"
+        if res.returncode != 0 or not squash.is_dir():
+            sys.exit(f"radnix: failed to extract '{appimage_path.name}'")
+
+        collect_extracted_tree(squash, out_dir, fallback_bin_name=app_name)
+
+
+def unpack_tarball_to(tar_path: Path, out_dir: Path) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        extract_dir = Path(tmp) / "extracted"
+        extract_dir.mkdir()
+        with tarfile.open(tar_path, "r:*") as tf:
+            tf.extractall(extract_dir, filter="data")
+
+        entries = [p for p in extract_dir.iterdir() if p.is_dir()]
+        root = entries[0] if len(entries) == 1 and len(list(extract_dir.iterdir())) == 1 else extract_dir
+        collect_extracted_tree(root, out_dir)
+
+
+def collect_extracted_tree(root: Path, out_dir: Path, fallback_bin_name: str | None = None) -> None:
+    for sub in INSTALL_SUBDIRS:
+        (out_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    # Collect binaries from common folders or top-level executables
+    bin_dirs = [root / "usr" / "bin", root / "bin", root]
+    for bdir in bin_dirs:
+        if not bdir.is_dir():
+            continue
+        for item in bdir.iterdir():
+            if item.is_file() and os.access(item, os.X_OK) and not item.name.endswith(".so"):
+                shutil.copy2(item, out_dir / "binary" / item.name)
+
+    if fallback_bin_name and (root / "AppRun").exists():
+        shutil.copy2(root / "AppRun", out_dir / "binary" / fallback_bin_name)
+
+    # Collect shared libraries
+    for lib_dir in (root / "usr" / "lib", root / "usr" / "lib64", root / "lib", root / "lib64", root):
+        if lib_dir.is_dir():
+            for so in lib_dir.rglob("*.so*"):
+                if so.is_file():
+                    shutil.copy2(so, out_dir / "library" / so.name)
+
+    # Collect .desktop files and icons
+    for desktop in root.rglob("*.desktop"):
+        shutil.copy2(desktop, out_dir / "desktop" / desktop.name)
+    for icon in root.rglob("*"):
+        if icon.is_file() and icon.suffix.lower() in (".png", ".svg"):
+            shutil.copy2(icon, out_dir / "icons" / icon.name)
+
+
+def handle_missing_assets(
+    target: Path,
+    desktop_arg: str | None,
+    icon_arg: str | None,
+    no_prompt: bool,
+) -> None:
+    has_desktop = any((target / "desktop").glob("*.desktop"))
+    has_icon = any((target / "icons").iterdir())
+
+    if not has_desktop:
+        src = Path(desktop_arg).expanduser() if desktop_arg else None
+        if src is None and not no_prompt and sys.stdin.isatty():
+            raw = input("No .desktop file found. Enter path to .desktop file (or press Enter to skip): ").strip()
+            if raw:
+                src = Path(raw).expanduser()
+        if src and src.is_file():
+            shutil.copy2(src, target / "desktop" / src.name)
+        elif src:
+            print(f"Warning: .desktop file not found at '{src}', skipped.", file=sys.stderr)
+
+    if not has_icon:
+        src = Path(icon_arg).expanduser() if icon_arg else None
+        if src is None and not no_prompt and sys.stdin.isatty():
+            raw = input("No icon file found. Enter path to icon file (.png/.svg, or press Enter to skip): ").strip()
+            if raw:
+                src = Path(raw).expanduser()
+        if src and src.is_file():
+            shutil.copy2(src, target / "icons" / src.name)
+        elif src:
+            print(f"Warning: icon file not found at '{src}', skipped.", file=sys.stderr)
+
+
+def deploy_bundle(
+    installer: Path,
+    app_name: str,
+    upgrade: bool = False,
+    desktop_arg: str | None = None,
+    icon_arg: str | None = None,
+    no_prompt: bool = False,
+) -> None:
+    target = APPS_DIR / app_name
+    if not upgrade and target.exists():
+        sys.exit(f"radnix: '{app_name}' is already installed (use 'radnix app upgrade {app_name}')")
+    if upgrade and not target.exists():
+        sys.exit(f"radnix: '{app_name}' is not installed")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        stage_out = Path(tmp) / "out"
+        stage_out.mkdir()
+        lower = installer.name.lower()
+        if lower.endswith(".rpm"):
+            unpack_rpm_to(installer, stage_out)
+        elif lower.endswith(".deb"):
+            unpack_deb_to(installer, stage_out)
+        elif lower.endswith(".appimage"):
+            unpack_appimage_to(installer, stage_out, app_name)
+        else:
+            unpack_tarball_to(installer, stage_out)
+
+        ensure_structure(target)
+        for sub in INSTALL_SUBDIRS:
+            dest_sub = target / sub
+            if upgrade and dest_sub.exists():
+                shutil.rmtree(dest_sub)
+            shutil.copytree(stage_out / sub, dest_sub, dirs_exist_ok=True)
+
+    handle_missing_assets(target, desktop_arg, icon_arg, no_prompt)
+    rewrite_desktop_files(target, app_name)
+    action = "Upgraded" if upgrade else "Installed"
+    print(f"{action} '{app_name}' from {installer.name} ({dir_size_mb(target):.1f} MB)")
+
+
+def cmd_app_install(args: argparse.Namespace) -> None:
+    APPS_DIR.mkdir(parents=True, exist_ok=True)
+    SOURCE_DIR.mkdir(parents=True, exist_ok=True)
+
+    installer = find_installer(args.app)
+    if installer is None:
+        sys.exit(f"radnix: no matching installer in {SOURCE_DIR} for '{args.app}'")
+    deploy_bundle(
+        installer,
+        args.app.lower(),
+        upgrade=False,
+        desktop_arg=args.desktop,
+        icon_arg=args.icon,
+        no_prompt=args.no_prompt,
+    )
+
+
+def cmd_app_upgrade(args: argparse.Namespace) -> None:
+    targets = (
+        [args.app]
+        if args.app
+        else ([p.name for p in sorted(APPS_DIR.iterdir()) if p.is_dir()] if APPS_DIR.exists() else [])
+    )
+    if not targets:
+        print("No installed apps to upgrade.")
+        return
+    for app_name in targets:
+        installer = find_installer(app_name)
+        if installer is None:
+            print(f"Skipping '{app_name}': no matching installer in {SOURCE_DIR}")
+            continue
+        deploy_bundle(installer, app_name, upgrade=True, no_prompt=True)
+
+
+def cmd_app_remove(args: argparse.Namespace) -> None:
+    target = APPS_DIR / args.app
+    if not target.exists():
+        sys.exit(f"radnix: '{args.app}' is not installed")
+    if not args.yes:
+        reply = input(f"Delete '{target}' and all app data? [y/N]: ")
+        if reply.strip().lower() not in ("y", "yes"):
+            print("Cancelled.")
+            return
+    shutil.rmtree(target)
+    print(f"Removed '{args.app}'.")
+
+
+def cmd_app_list(_: argparse.Namespace) -> None:
+    if not APPS_DIR.exists():
+        print("No apps installed.")
+        return
+    apps = sorted(p for p in APPS_DIR.iterdir() if p.is_dir())
+    if not apps:
+        print("No apps installed.")
+        return
+    print(f"{'APP':<20} {'SIZE (MB)':>10} {'BINARIES':>10} {'DESKTOP':>9}")
+    for app in apps:
+        bins = len(list((app / "binary").glob("*"))) if (app / "binary").is_dir() else 0
+        has_desktop = "yes" if (app / "desktop").is_dir() and any((app / "desktop").glob("*.desktop")) else "no"
+        print(f"{app.name:<20} {dir_size_mb(app):>10.1f} {bins:>10} {has_desktop:>9}")
+
+
+def cmd_app_run(args: argparse.Namespace) -> None:
+    cmd = ["radnix-run", args.app]
+    if args.binary:
+        cmd.append(args.binary)
+    cmd.extend(args.args)
+    os.execvp("radnix-run", cmd)
+
+
+def cmd_app_gui(_: argparse.Namespace) -> None:
+    os.execvp("radnix-gui", ["radnix-gui"])
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="radnix", description="Radnix system and app manager")
+    top = parser.add_subparsers(dest="scope", required=True)
+
+    app_parser = top.add_parser("app", help="Manage modular user apps in ~/apps/")
+    app_sub = app_parser.add_subparsers(dest="action", required=True)
+
+    p_inst = app_sub.add_parser("install", help="Install an app from ~/binary-source")
+    p_inst.add_argument("app", help="App name without extension (e.g. ffmpeg)")
+    p_inst.add_argument("--desktop", help="Path to a .desktop file if missing from installer")
+    p_inst.add_argument("--icon", help="Path to an icon file if missing from installer")
+    p_inst.add_argument("--no-prompt", action="store_true", help="Do not prompt for missing .desktop/icon")
+    p_inst.set_defaults(func=cmd_app_install)
+
+    p_upg = app_sub.add_parser("upgrade", help="Upgrade one or all apps from ~/binary-source")
+    p_upg.add_argument("app", nargs="?", help="Optional app name")
+    p_upg.set_defaults(func=cmd_app_upgrade)
+
+    p_rm = app_sub.add_parser("remove", aliases=["rm"], help="Delete an app folder completely")
+    p_rm.add_argument("app", help="App name")
+    p_rm.add_argument("-y", "--yes", action="store_true", help="Skip confirmation")
+    p_rm.set_defaults(func=cmd_app_remove)
+
+    p_ls = app_sub.add_parser("list", aliases=["ls"], help="List installed apps")
+    p_ls.set_defaults(func=cmd_app_list)
+
+    p_run = app_sub.add_parser("run", help="Run an app via radnix-run")
+    p_run.add_argument("app", help="App name")
+    p_run.add_argument("binary", nargs="?", help="Binary name")
+    p_run.add_argument("args", nargs=argparse.REMAINDER)
+    p_run.set_defaults(func=cmd_app_run)
+
+    p_gui = app_sub.add_parser("gui", help="Open the GTK4 Radnix Apps manager")
+    p_gui.set_defaults(func=cmd_app_gui)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

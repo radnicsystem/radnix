@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+import os
+import re
+import shutil
+import subprocess
+import threading
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gtk  # pyright: ignore[reportAttributeAccessIssue]
+
+APPS_DIR = Path(os.environ.get("RADNIX_APPS_DIR", Path.home() / "apps"))
+SOURCE_DIR = Path(os.environ.get("RADNIX_SOURCE_DIR", Path.home() / "binary-source"))
+SUPPORTED_EXTS = (".rpm", ".appimage", ".deb", ".tar.xz", ".tar.bz2", ".tar.bz", ".tar.gz")
+
+
+def normalize_name(filename: str) -> str:
+    stem = re.sub(
+        r"\.(rpm|AppImage|deb|tar\.xz|tar\.bz2|tar\.bz|tar\.gz)$",
+        "",
+        filename,
+        flags=re.IGNORECASE,
+    )
+    return re.split(r"[-_]\d", stem, maxsplit=1)[0].lower()
+
+
+class RadnixWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app, title="Radnix Apps", default_width=640, default_height=480)
+
+        self.toast_overlay = Adw.ToastOverlay()
+        toolbar_view = Adw.ToolbarView()
+
+        header = Adw.HeaderBar()
+        self.stack = Adw.ViewStack()
+        switcher = Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE)
+        header.set_title_widget(switcher)
+
+        refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh")
+        refresh_btn.connect("clicked", lambda _: self.refresh_all())
+        header.pack_end(refresh_btn)
+
+        toolbar_view.add_top_bar(header)
+
+        self.installed_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.installed_list.add_css_class("boxed-list")
+        self.stack.add_titled_with_icon(
+            self._wrap_scroll(self.installed_list),
+            "installed",
+            "Installed",
+            "application-x-executable-symbolic",
+        )
+
+        self.sources_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.sources_list.add_css_class("boxed-list")
+        self.stack.add_titled_with_icon(
+            self._wrap_scroll(self.sources_list),
+            "sources",
+            "Installers",
+            "folder-download-symbolic",
+        )
+
+        toolbar_view.set_content(self.stack)
+        self.toast_overlay.set_child(toolbar_view)
+        self.set_content(self.toast_overlay)
+        self.refresh_all()
+
+    def _wrap_scroll(self, child: Gtk.Widget) -> Gtk.ScrolledWindow:
+        clamp = Adw.Clamp(maximum_size=580, margin_top=16, margin_bottom=16, margin_start=12, margin_end=12)
+        clamp.set_child(child)
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        scroll.set_child(clamp)
+        return scroll
+
+    def _clear_listbox(self, lb: Gtk.ListBox) -> None:
+        while row := lb.get_row_at_index(0):
+            lb.remove(row)
+
+    def refresh_all(self) -> None:
+        self._clear_listbox(self.installed_list)
+        self._clear_listbox(self.sources_list)
+
+        APPS_DIR.mkdir(parents=True, exist_ok=True)
+        SOURCE_DIR.mkdir(parents=True, exist_ok=True)
+
+        apps = sorted(p for p in APPS_DIR.iterdir() if p.is_dir())
+        if not apps:
+            self.installed_list.append(
+                Adw.ActionRow(title="No apps installed", subtitle=f"Place packages in {SOURCE_DIR}")
+            )
+        for app_dir in apps:
+            size_mb = sum(f.stat().st_size for f in app_dir.rglob("*") if f.is_file()) / (1024 * 1024)
+            row = Adw.ActionRow(title=app_dir.name, subtitle=f"{size_mb:.1f} MB")
+
+            run_btn = Gtk.Button(icon_name="media-playback-start-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Launch")
+            run_btn.connect("clicked", lambda _, n=app_dir.name: subprocess.Popen(["radnix", "app", "run", n]))
+
+            upg_btn = Gtk.Button(icon_name="software-update-available-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Upgrade")
+            upg_btn.connect("clicked", lambda _, n=app_dir.name: self.run_cli(["radnix", "app", "upgrade", n], f"Upgraded {n}"))
+
+            rm_btn = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Delete app folder")
+            rm_btn.add_css_class("destructive-action")
+            rm_btn.connect("clicked", lambda _, n=app_dir.name: self.run_cli(["radnix", "app", "remove", "-y", n], f"Removed {n}"))
+
+            row.add_suffix(run_btn)
+            row.add_suffix(upg_btn)
+            row.add_suffix(rm_btn)
+            self.installed_list.append(row)
+
+        installers = sorted(p for p in SOURCE_DIR.iterdir() if p.is_file() and p.name.lower().endswith(SUPPORTED_EXTS))
+        if not installers:
+            self.sources_list.append(
+                Adw.ActionRow(title="No installers found", subtitle=f"Download packages to {SOURCE_DIR}")
+            )
+        for pkg in installers:
+            app_name = normalize_name(pkg.name)
+            row = Adw.ActionRow(title=app_name, subtitle=pkg.name)
+            inst_btn = Gtk.Button(label="Install", valign=Gtk.Align.CENTER)
+            inst_btn.add_css_class("suggested-action")
+            inst_btn.connect(
+                "clicked",
+                lambda _, n=app_name: self.run_cli(
+                    ["radnix", "app", "install", "--no-prompt", n],
+                    f"Installed {n}",
+                    check_assets_for=n,
+                ),
+            )
+            row.add_suffix(inst_btn)
+            self.sources_list.append(row)
+
+    def run_cli(self, cmd: list[str], success_msg: str, check_assets_for: str | None = None) -> None:
+        self.toast_overlay.add_toast(Adw.Toast(title=f"Running: {' '.join(cmd)}..."))
+
+        def worker() -> None:
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            ok = res.returncode == 0
+            msg = success_msg if ok else (res.stderr.strip() or "Operation failed")
+            GLib.idle_add(self._on_done, msg, check_assets_for if ok else None)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_done(self, msg: str, app_name: str | None) -> None:
+        self.toast_overlay.add_toast(Adw.Toast(title=msg))
+        self.refresh_all()
+        if app_name:
+            self._prompt_missing_assets(app_name)
+
+    def _prompt_missing_assets(self, app_name: str) -> None:
+        app_dir = APPS_DIR / app_name
+        if not any((app_dir / "desktop").glob("*.desktop")):
+            self._pick_file(f"Select .desktop file for {app_name}", app_dir / "desktop", lambda: self._prompt_missing_icon(app_name))
+        else:
+            self._prompt_missing_icon(app_name)
+
+    def _prompt_missing_icon(self, app_name: str) -> None:
+        app_dir = APPS_DIR / app_name
+        if not any((app_dir / "icons").iterdir()):
+            self._pick_file(f"Select icon file for {app_name}", app_dir / "icons", self.refresh_all)
+
+    def _pick_file(self, title: str, dest_dir: Path, on_complete) -> None:
+        dialog = Gtk.FileDialog(title=title)
+
+        def on_selected(dlg, result):
+            try:
+                gfile = dlg.open_finish(result)
+                if gfile and gfile.get_path():
+                    src = Path(gfile.get_path())
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dest_dir / src.name)
+            except GLib.Error as err:
+                print(f"File selection skipped: {err.message}")
+            on_complete()
+
+        dialog.open(self, None, on_selected)
+
+
+class RadnixApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="org.radnix.Apps")
+
+    def do_activate(self):
+        win = self.props.active_window or RadnixWindow(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    RadnixApp().run(None)

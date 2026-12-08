@@ -1,0 +1,10 @@
+[Unit]
+Description=Radnix modular apps XDG runtime indexer
+After=graphical-session-pre.target
+
+[Service]
+ExecStart=/usr/libexec/radnix-app-index
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

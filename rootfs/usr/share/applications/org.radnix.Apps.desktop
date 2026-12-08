@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Radnix Apps
+Comment=Manage modular applications in ~/apps
+Exec=radnix-gui
+Icon=system-software-install
+Categories=System;PackageManager;

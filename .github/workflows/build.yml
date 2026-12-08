@@ -1,0 +1,29 @@
+name: Build Radnix OS Image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build Radnix container image
+        run: podman build --file Containerfile --tag ghcr.io/${IMAGE_NAME}:latest .
+
+      - name: Push image to ghcr.io
+        run: podman push ghcr.io/${IMAGE_NAME}:latest

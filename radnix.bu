@@ -1,0 +1,38 @@
+variant: fcos
+version: 1.7.0
+
+passwd:
+  users:
+    - name: radnix
+      groups:
+        - wheel
+      # Generate with: mkpasswd --method=yescrypt
+      password_hash: "$y$j9T$replace_with_your_yescrypt_hash"
+      ssh_authorized_keys:
+        - "ssh-ed25519 AAAA...replace_with_your_public_key"
+
+storage:
+  files:
+    - path: /etc/hostname
+      mode: 0644
+      contents:
+        inline: radnix
+
+  directories:
+    - path: /var/home/radnix/apps
+      mode: 0755
+      user:
+        name: radnix
+      group:
+        name: radnix
+    - path: /var/home/radnix/binary-source
+      mode: 0755
+      user:
+        name: radnix
+      group:
+        name: radnix
+
+systemd:
+  units:
+    - name: firewalld.service
+      enabled: true

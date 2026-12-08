@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APPS_ROOT="/var/home/${USER}/apps"
+XDG_OUT="${XDG_RUNTIME_DIR}/radnix-xdg"
+
+sync_index() {
+  mkdir -p "${APPS_ROOT}" "${XDG_OUT}/applications" "${XDG_OUT}/icons"
+  find "${XDG_OUT}/applications" "${XDG_OUT}/icons" -type l -delete
+
+  for app_dir in "${APPS_ROOT}"/*; do
+    [[ -d "${app_dir}" ]] || continue
+    if [[ -d "${app_dir}/desktop" ]]; then
+      for f in "${app_dir}/desktop"/*.desktop; do
+        [[ -e "$f" ]] && ln -sfn "$f" "${XDG_OUT}/applications/$(basename "$f")"
+      done
+    fi
+    if [[ -d "${app_dir}/icons" ]]; then
+      for f in "${app_dir}/icons"/*; do
+        [[ -e "$f" ]] && ln -sfn "$f" "${XDG_OUT}/icons/$(basename "$f")"
+      done
+    fi
+  done
+}
+
+sync_index
+while inotifywait -q -r -e create,delete,move,modify "${APPS_ROOT}"; do
+  sync_index
+done
