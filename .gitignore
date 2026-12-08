@@ -1,0 +1,15 @@
+# Compiled Ignition config (contains password hash / keys)
+*.ign
+
+# Exported OCI archives and generated disk/ISO images
+*.ociarchive
+*.qcow2
+*.raw
+*.iso
+*.img
+*live-kernel*
+
+# Cloned helper repos & temporary build artifacts
+custom-coreos-disk-images/
+tmp/
+*.tmp
