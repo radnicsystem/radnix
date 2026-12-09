@@ -34,6 +34,8 @@ RUN chmod +x \
 
 # Switch FCOS default target to graphical.target and enable services
 RUN systemctl set-default graphical.target && \
+    ln -sf /usr/lib/systemd/system/graphical.target /etc/systemd/system/default.target && \
+    ln -sf /usr/lib/systemd/system/graphical.target /usr/lib/systemd/system/default.target && \
     systemctl enable gdm.service && \
     systemctl enable firewalld.service && \
     systemctl --global enable radnix-app-index.service
